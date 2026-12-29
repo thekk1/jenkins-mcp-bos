@@ -3,6 +3,7 @@
 [mcp-jenkins](https://github.com/lanbaoshen/mcp-jenkins) 3.6.0 with additional tools:
 
 - `job_check_list` (`bos_list.py`): checks a whole list of job names against all items of all folders in one call.
+- `find_items` (`bos_list.py`): finds items by a term in their name; case is ignored, space, `-`, `_` and `/` are the same.
 - `list_builds` (`bos_builds.py`): the builds of all jobs that started in a period, with result and who or what
   started them; `started_by: "me"` filters on the account the request runs as.
 - `get_builds` (`bos_batch.py`): several builds in one call, with result, start, duration, cause, parameters and
