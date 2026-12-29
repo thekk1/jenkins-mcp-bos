@@ -96,7 +96,8 @@ NAME_WORDS = re.compile(r'[^\W_]+(?:\.[^\W_]+)*')
 
 
 @mcp.tool(tags=['read'])
-async def find_items(ctx: Context, term: str, content: bool = False, job: str = '') -> dict:
+async def find_items(ctx: Context, term: str, content: bool = False, job: str = '',
+                     build: int = 0) -> dict:
     """Find a term in the names of Jenkins items (jobs, folders, pipelines) of all folders and, with content, in
     job configurations and build logs
 
@@ -107,17 +108,23 @@ async def find_items(ctx: Context, term: str, content: bool = False, job: str = 
         term: The term, whole and without quotes or wildcards.
         content: Also search the configuration and the newest build log of every job. Leave it false to look up a
             job by its name.
-        job: Full name of one job: search its configuration and the logs of all its kept builds, newest first.
+        job: Full name of one job: search its configuration and the logs of all its kept builds, newest first, and
+            return every line with the term and its line number.
+        build: With job, search only the log of this build number, to tell where in a build the term stands.
 
     Returns:
         items_scanned, total, items (fullname, color, url) and, if no name holds the whole term, words_apart:
         items whose names hold all its words in another place or order. With content or job also content: logs_searched
         (which logs), hits (fullname, found_in, build, date, url, passage; match "near": name and version stand
-        apart, at most 500 characters, judge from the passage whether they belong together) and not_checked.
+        apart, at most 500 characters, judge from the text whether they belong together) and not_checked. With job a
+        hit has lines (line, text) instead of a passage, at most 100 in all and without build 20 per log; lines_total
+        counts all lines of the hit.
     """
     words = [word.lower() for word in NAME_WORDS.findall(term)]
     if not words:
         raise ValueError('term holds no words')
+    if build and not job.strip():
+        raise ValueError('build needs job')
     client = jenkins(ctx)
     items = [item.model_dump(exclude_none=True) for item in client.get_items()]
     # Der Begriff beginnt an einem Wortanfang; danach darf das Wort weitergehen ("deploy" findet "deployment"),
@@ -137,5 +144,5 @@ async def find_items(ctx: Context, term: str, content: bool = False, job: str = 
         result['words_apart'] = apart[:50]
     if content or job.strip():
         # Im Thread, damit die Suche andere Aufrufe des Servers nicht aufhaelt
-        result['content'] = await anyio.to_thread.run_sync(search_content, client, term, job.strip())
+        result['content'] = await anyio.to_thread.run_sync(search_content, client, term, job.strip(), build)
     return result

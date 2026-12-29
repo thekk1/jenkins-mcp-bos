@@ -5,8 +5,9 @@
 - `job_check_list` (`bos_list.py`): checks a whole list of job names against all items of all folders in one call.
 - `find_items` (`bos_list.py`): finds items by a term in their name; case is ignored, space, `-`, `_` and `/` are the same.
   With `content` it also searches the configuration and the newest build log of every job, with `job` all kept logs of
-  that job (`bos_search.py`): name and version may stand up to 500 characters apart, each hit has its passage, values
-  of passwords and tokens are masked, and the search stops after 45 s and lists what was not checked.
+  that job or the log of one `build` (`bos_search.py`). Name and version may stand up to 500 characters apart. A hit has
+  its passage, with `job` every line with the term and its line number. Values of passwords and tokens are masked, and the
+  search stops after 45 s and lists what was not checked.
 - `list_builds` (`bos_builds.py`): the builds of all jobs that started in a period, with result and who or what
   started them; `started_by: "me"` filters on the account the request runs as.
 - `get_builds` (`bos_batch.py`): several builds in one call, with result, start, duration, cause, parameters and

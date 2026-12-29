@@ -1,7 +1,8 @@
 """Suche nach einem Begriff in Konfigurationen und Build-Logs, benutzt von find_items (bos_list.py).
 
 Jenkins hat keine Volltextsuche. Das Werkzeug liest die Konfiguration und das neueste Log jedes Jobs, mit einem
-genannten Job die Logs aller aufbewahrten Builds, neueste zuerst. LibreChat bricht einen Aufruf nach 60 s ab.
+genannten Job die Logs aller aufbewahrten Builds, neueste zuerst, oder nur eines Builds; dann nennt es alle Zeilen
+mit dem Begriff und ihre Nummer. LibreChat bricht einen Aufruf nach 60 s ab.
 """
 from concurrent.futures import ThreadPoolExecutor
 import codecs
@@ -21,6 +22,9 @@ NEAR_CHARS = 500
 CONTEXT = 120
 MAX_HITS = 100
 MAX_LISTED = 30
+MAX_LINES = 100
+MAX_LINES_EACH = 20
+LINE_CONTEXT = 200
 FOLDER_DEPTH = 10
 ZONE = zoneinfo.ZoneInfo('Europe/Berlin')
 WORD = re.compile(r'[^\W_]+(?:\.[^\W_]+)*')
@@ -75,8 +79,9 @@ class Term:
         return best
 
 
-def passage(text: str, start: int, end: int) -> str:
-    left, right = max(0, start - CONTEXT), min(len(text), end + CONTEXT)
+def passage(text: str, start: int, end: int, first: int = 0, last: int | None = None, context: int = CONTEXT) -> str:
+    """Umgebung der Stelle, mit first und last nicht ueber diese Grenzen (Zeile) hinaus."""
+    left, right = max(first, start - context), min(len(text) if last is None else last, end + context)
     # Zugangsdaten mit weiterer Umgebung ersetzen, damit ein angeschnittener Name nicht seinen Wert stehen laesst
     outer = max(0, left - 300)
     before, inside, after = text[outer:left], text[left:right], text[right:right + 300]
@@ -85,6 +90,47 @@ def passage(text: str, start: int, end: int) -> str:
         marked = secret.sub(lambda m: m[1] + '***' + ''.join(c for c in m[0][len(m[1]):] if c in '\x00\x01'), marked)
     marked = marked[marked.find('\x00') + 1:]
     return ' '.join(marked.split('\x01')[0].split())
+
+
+class Lines:
+    """Liest Abschnitte mit und merkt sich jede Zeile mit dem Begriff; die Zeilen zaehlen ab 1 wie in der Konsole."""
+
+    def __init__(self, chunks, term: Term) -> None:
+        self.chunks, self.term = chunks, term
+        self.needle = re.compile(re.escape(max(term.needles, key=len)), re.IGNORECASE)
+        self.total, self.found = 0, []
+        self.text, self.start, self.number = '', 0, 1
+
+    def __iter__(self):
+        decoder = codecs.getincrementaldecoder('utf-8')('replace')
+        for chunk in self.chunks:
+            self.text += decoder.decode(chunk)
+            end = self.text.rfind('\n') + 1
+            # Eine Zeile ohne Ende sammelt nicht das ganze Log im Speicher
+            self._scan(max(end, self.start) if len(self.text) - max(end, self.start) < 4 * CHUNK else len(self.text))
+            yield chunk
+        self._scan(len(self.text))
+
+    def _scan(self, stop: int) -> None:
+        text, at, counted, number = self.text, self.start, self.start, self.number
+        while match := self.needle.search(text, at, stop):
+            first = text.rfind('\n', 0, match.start()) + 1
+            last = text.find('\n', match.end(), stop)
+            last = stop if last < 0 else last
+            if hit := self.term.find(text[first:last]):
+                self.total += 1
+                if len(self.found) < MAX_LINES:
+                    number += text.count('\n', counted, first)
+                    counted = max(counted, first)
+                    entry = {'line': number, 'text': passage(text, first + hit[1], first + hit[2], first, last, LINE_CONTEXT)}
+                    self.found.append(entry if hit[0] == 'whole' else {**entry, 'match': 'near'})
+            at = last
+            if at >= stop:
+                break
+        self.number = number + text.count('\n', counted, stop)
+        # Vorlauf behalten: Der Name eines Zugangsdatums kann in der Zeile davor stehen
+        keep = max(0, stop - OVERLAP)
+        self.text, self.start = text[keep:], stop - keep
 
 
 def search_stream(chunks, term: Term, deadline: float) -> tuple[str, str] | None:
@@ -143,7 +189,17 @@ def _log_chunks(client, fullname: str, number: int):
         yield from response.iter_content(CHUNK)
 
 
-def search_content(client, text: str, job: str) -> dict:
+def _all_lines(chunks, term: Term, deadline: float) -> tuple[str, str, Lines] | None:
+    lines = Lines(chunks, term)
+    rest = iter(lines)
+    hit = search_stream(rest, term, deadline)
+    for _ in rest:
+        if time.monotonic() > deadline:
+            raise TimeoutError
+    return (*hit, lines) if hit else None
+
+
+def search_content(client, text: str, job: str, number: int = 0) -> dict:
     term = Term(text)
     deadline = time.monotonic() + SECONDS
     client.timeout = max(getattr(client, 'timeout', 0) or 0, TIMEOUT)
@@ -152,7 +208,9 @@ def search_content(client, text: str, job: str) -> dict:
         jobs = [j for j in jobs if j['fullname'].lower() == job.strip().strip('/').lower()]
         if not jobs:
             raise ValueError(f'no job {job!r}; find its full name with content false')
-        logs = [(jobs[0], build) for build in _builds(client, jobs[0]['fullname'])]
+        logs = [(jobs[0], b) for b in _builds(client, jobs[0]['fullname']) if number in (0, b['number'])]
+        if number and not logs:
+            raise ValueError(f'no kept build {number} of {jobs[0]["fullname"]}')
     else:
         logs = [(j, j['last']) for j in jobs if j['last']]
     logs.sort(key=lambda entry: entry[1].get('timestamp') or 0, reverse=True)
@@ -169,7 +227,7 @@ def search_content(client, text: str, job: str) -> dict:
                 chunks = iter([config.content])
             else:
                 chunks = _log_chunks(client, item['fullname'], build['number'])
-            return entry, search_stream(chunks, term, deadline), None
+            return entry, (_all_lines if job else search_stream)(chunks, term, deadline), None
         except TimeoutError:
             return entry, None, 'time'
         except Exception as e:  # noqa: BLE001 - ein Job ohne Zugriff soll die anderen nicht abbrechen
@@ -179,7 +237,7 @@ def search_content(client, text: str, job: str) -> dict:
     with ThreadPoolExecutor(WORKERS) as pool:
         checked = list(pool.map(check, work))
 
-    hits, not_checked = [], []
+    hits, not_checked, room = [], [], MAX_LINES
     for (item, build), hit, error in checked:
         place = {'fullname': item['fullname'], 'found_in': 'log' if build else 'configuration'}
         if build:
@@ -190,12 +248,19 @@ def search_content(client, text: str, job: str) -> dict:
             place['place'] = place.pop('found_in')
             not_checked.append({**place, 'reason': error})
         elif hit:
-            hits.append({**place, 'match': hit[0], 'passage': hit[1]})
+            place['match'] = hit[0]
+            if job and hit[2].total:
+                place |= {'lines_total': hit[2].total, 'lines': hit[2].found[:room if number else min(room, MAX_LINES_EACH)]}
+                room -= len(place['lines'])
+            else:
+                place['passage'] = hit[1]
+            hits.append(place)
     hits.sort(key=lambda h: h['match'] == 'near')
     result = {
         'configurations_checked': sum(1 for (_, b), _, e in checked if b is None and not e),
         'logs_checked': sum(1 for (_, b), _, e in checked if b and not e),
-        'logs_searched': 'all kept builds of the job' if job else 'newest build of each job, no older builds',
+        'logs_searched': (f'build {number} only' if number else 'all kept builds of the job') if job
+        else 'newest build of each job, no older builds',
         'total': len(hits), 'hits': hits[:MAX_HITS], 'not_checked_total': len(not_checked),
     }
     if not_checked:
