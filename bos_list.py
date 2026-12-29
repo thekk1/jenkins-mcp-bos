@@ -88,3 +88,43 @@ async def job_check_list(ctx: Context, values: str, match: str = 'name', only_mi
     if not only_missing:
         result['found'] = found
     return result
+
+
+NAME_WORDS = re.compile(r'[^\W_]+(?:\.[^\W_]+)*')
+
+
+@mcp.tool(tags=['read'])
+async def find_items(ctx: Context, term: str) -> dict:
+    """Find Jenkins items (jobs, folders, pipelines) of all folders by a term in their name
+
+    Case is ignored and space, "-", "_" and "/" are the same: "deploy product" finds Deploy_Product and
+    deploy-product-test. Use this for a search by name; query_items takes regular expressions, which are
+    case-sensitive.
+
+    Args:
+        term: The term, whole and without quotes or wildcards.
+
+    Returns:
+        items_scanned, total, items (fullname, color, url) and, if no name holds the whole term, words_apart:
+        items whose names hold all its words in another place or order
+    """
+    words = [word.lower() for word in NAME_WORDS.findall(term)]
+    if not words:
+        raise ValueError('term holds no words')
+    items = [item.model_dump(exclude_none=True) for item in jenkins(ctx).get_items()]
+    # Der Begriff beginnt an einem Wortanfang; danach darf das Wort weitergehen ("deploy" findet "deployment"),
+    # eine Zahl nicht ("7.1" findet nicht "7.10").
+    end = r'(?!\d|\.\d)' if words[-1][-1].isdigit() else ''
+    whole = re.compile(r'(?<![^\W_])' + r'[\s_/-]+'.join(re.escape(word) for word in words) + end, re.IGNORECASE)
+    hits, apart = [], []
+    for item in items:
+        fullname = item.get('fullname') or item.get('name', '')
+        entry = {key: item.get(key) for key in ('fullname', 'color', 'url') if item.get(key)}
+        if whole.search(fullname):
+            hits.append(entry)
+        elif all(word in fullname.lower() for word in words):
+            apart.append(entry)
+    result: dict[str, Any] = {'items_scanned': len(items), 'total': len(hits), 'items': hits[:200]}
+    if not hits and apart:
+        result['words_apart'] = apart[:50]
+    return result
