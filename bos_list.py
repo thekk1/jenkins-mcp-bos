@@ -6,10 +6,12 @@ import json
 import re
 from typing import Any
 
+import anyio.to_thread
 from fastmcp import Context
 
 from mcp_jenkins.core.lifespan import jenkins
 from mcp_jenkins.server import mcp
+from mcp_jenkins.server.bos_search import search_content
 
 MAX_TERMS = 1000
 MAX_HITS = 20
@@ -94,24 +96,30 @@ NAME_WORDS = re.compile(r'[^\W_]+(?:\.[^\W_]+)*')
 
 
 @mcp.tool(tags=['read'])
-async def find_items(ctx: Context, term: str) -> dict:
-    """Find Jenkins items (jobs, folders, pipelines) of all folders by a term in their name
+async def find_items(ctx: Context, term: str, content: bool = False, job: str = '') -> dict:
+    """Find a term in the names of Jenkins items (jobs, folders, pipelines) of all folders and, with content, in
+    job configurations and build logs
 
     Case is ignored and space, "-", "_" and "/" are the same: "deploy product" finds Deploy_Product and
-    deploy-product-test. Use this for a search by name; query_items takes regular expressions, which are
-    case-sensitive.
+    deploy-product-test. query_items takes regular expressions on names, which are case-sensitive.
 
     Args:
         term: The term, whole and without quotes or wildcards.
+        content: Also search the configuration and the newest build log of every job. Leave it false to look up a
+            job by its name.
+        job: Full name of one job: search its configuration and the logs of all its kept builds, newest first.
 
     Returns:
         items_scanned, total, items (fullname, color, url) and, if no name holds the whole term, words_apart:
-        items whose names hold all its words in another place or order
+        items whose names hold all its words in another place or order. With content or job also content: logs_searched
+        (which logs), hits (fullname, found_in, build, date, url, passage; match "near": name and version stand
+        apart, at most 500 characters, judge from the passage whether they belong together) and not_checked.
     """
     words = [word.lower() for word in NAME_WORDS.findall(term)]
     if not words:
         raise ValueError('term holds no words')
-    items = [item.model_dump(exclude_none=True) for item in jenkins(ctx).get_items()]
+    client = jenkins(ctx)
+    items = [item.model_dump(exclude_none=True) for item in client.get_items()]
     # Der Begriff beginnt an einem Wortanfang; danach darf das Wort weitergehen ("deploy" findet "deployment"),
     # eine Zahl nicht ("7.1" findet nicht "7.10").
     end = r'(?!\d|\.\d)' if words[-1][-1].isdigit() else ''
@@ -127,4 +135,7 @@ async def find_items(ctx: Context, term: str) -> dict:
     result: dict[str, Any] = {'items_scanned': len(items), 'total': len(hits), 'items': hits[:200]}
     if not hits and apart:
         result['words_apart'] = apart[:50]
+    if content or job.strip():
+        # Im Thread, damit die Suche andere Aufrufe des Servers nicht aufhaelt
+        result['content'] = await anyio.to_thread.run_sync(search_content, client, term, job.strip())
     return result
